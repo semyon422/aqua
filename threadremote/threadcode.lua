@@ -55,6 +55,11 @@ local function handle(event)
 	if event.name == "stop" then
 		running = false
 		return
+	elseif event.name == "init" then
+		local ok, err = xpcall(assert(loadstring(event.codestring)), debug.traceback, unpack(event.args))
+		if not ok then
+			print("error in thread init function", err)
+		end
 	elseif event.name == "loadstring" then
 		local f = assert(loadstring(event.codestring))
 
