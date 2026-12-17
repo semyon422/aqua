@@ -21,10 +21,13 @@ local json = require("web.json")
 ---@field expires_at integer
 ---@field account_id string
 
+---@alias openai.SaveSubscriptionCredentials fun(credentials: openai.SubscriptionCredentials): boolean?, string?
+---@alias openai.ExchangeSubscriptionCode fun(code: string, verifier: string, redirect_uri: string): boolean?, string?
+
 ---@class openai.SubscriptionAuthOptions
 ---@field scheduler web.CosocketScheduler
 ---@field credentials openai.SubscriptionCredentials
----@field save_credentials fun()
+---@field save_credentials openai.SaveSubscriptionCredentials
 ---@field open_url fun(url: string): boolean
 ---@field request openai.RequestFunc
 ---@field server_factory (fun(handler: fun(req: web.Request, res: web.Response)): web.HttpServer)?
@@ -60,7 +63,11 @@ local json = require("web.json")
 ---@operator call: openai.SubscriptionAuth
 ---@field request openai.RequestFunc
 ---@field credentials openai.SubscriptionCredentials
----@field save_credentials fun()
+---@field save_credentials openai.SaveSubscriptionCredentials
+---@field revision integer
+---@field rejected_revision integer?
+---@field pending_credentials openai.SubscriptionCredentials?
+---@field owner_changed boolean?
 ---@field open_url fun(url: string): boolean
 ---@field server_factory fun(handler: fun(req: web.Request, res: web.Response)): web.HttpServer
 ---@field get_time fun(): integer
@@ -156,6 +163,7 @@ function SubscriptionAuth:new(options)
 	self.request = assert(options.request, "request is required")
 	self.credentials = assert(options.credentials, "credentials are required")
 	self.save_credentials = assert(options.save_credentials, "save_credentials is required")
+	self.revision = 0
 	self.open_url = assert(options.open_url, "open_url is required")
 	self.server_factory = options.server_factory or function(handler)
 		return HttpServer(options.scheduler, handler, {client_timeout = 30})
@@ -248,18 +256,20 @@ end
 ---@return table?
 ---@return string?
 function SubscriptionAuth:requestToken(params)
-	local res, err = self.request(self.token_url, encodeForm(params), {
+	local res = self.request(self.token_url, encodeForm(params), {
 		method = "POST",
+		timeout = 15,
 		headers = {['Content-Type'] = "application/x-www-form-urlencoded"},
 	})
-	if not res then return nil, err or "token request failed" end
-	local decoded, decode_err = json.decode_safe(res.body)
+	if not res then return nil, "OpenAI token request failed" end
+	local decoded = json.decode_safe(res.body)
 	---@cast decoded openai.TokenResponse?
 	if res.status < 200 or res.status >= 300 then
-		local oauth_error = type(decoded) == "table" and (decoded.error_description or decoded.error) or nil
-		return nil, ("OpenAI login returned HTTP %d: %s"):format(res.status, tostring(oauth_error or res.body))
+		local code = type(decoded) == "table" and decoded.error
+		return nil, ("OpenAI token request returned HTTP %d%s"):format(res.status,
+			code == "invalid_grant" and " (invalid_grant)" or "")
 	elseif type(decoded) ~= "table" then
-		return nil, "invalid OpenAI token response: " .. tostring(decode_err)
+		return nil, "Invalid OpenAI token response"
 	end
 	return decoded
 end
@@ -268,10 +278,10 @@ end
 ---@return boolean
 ---@return string?
 function SubscriptionAuth:storeTokens(tokens)
-	if type(tokens.access_token) ~= "string" then
+	if type(tokens.access_token) ~= "string" or tokens.access_token == "" then
 		return false, "OpenAI token response is missing access_token"
 	end
-	local refresh_token = tokens.refresh_token or self.credentials.refresh_token
+	local refresh_token = tokens.refresh_token
 	if type(refresh_token) ~= "string" or refresh_token == "" then
 		return false, "OpenAI token response is missing refresh_token"
 	end
@@ -285,12 +295,32 @@ function SubscriptionAuth:storeTokens(tokens)
 		expires_at = getTokenExpiration(tokens.access_token)
 	end
 	if not expires_at then return false, "OpenAI token response has no expiration" end
-	self.credentials.access_token = tokens.access_token
-	self.credentials.refresh_token = refresh_token
-	self.credentials.expires_at = expires_at
-	self.credentials.account_id = account_id
-	self.save_credentials()
-	self:setStatus("authenticated")
+	self.pending_credentials = {access_token = tokens.access_token, refresh_token = refresh_token,
+		expires_at = expires_at, account_id = account_id}
+	return self:persistPendingCredentials()
+end
+
+-- Retry persisting the issued pair, not exchanging the spent token on disk.
+---@return boolean
+---@return string?
+function SubscriptionAuth:persistPendingCredentials()
+	if self.owner_changed then return false, "OpenAI credential owner has changed" end
+	local pending = assert(self.pending_credentials)
+	local ok, saved, code = pcall(self.save_credentials, pending)
+	if ok and saved == false and code == "owner_changed" then
+		self.owner_changed = true
+		self.pending_credentials = nil
+		return false, "OpenAI credential owner has changed"
+	end
+	if not ok or saved == false then return false, "OpenAI credential write failed" end
+	self.credentials.access_token = pending.access_token
+	self.credentials.refresh_token = pending.refresh_token
+	self.credentials.expires_at = pending.expires_at
+	self.credentials.account_id = pending.account_id
+	self.pending_credentials = nil
+	self.revision = self.revision + 1
+	self.rejected_revision = nil
+	self:setStatus(self:isAuthenticated() and "authenticated" or "unauthenticated")
 	return true
 end
 
@@ -300,6 +330,7 @@ end
 ---@return boolean
 ---@return string?
 function SubscriptionAuth:exchangeAuthorizationCode(code, verifier, redirect_uri)
+	if self.owner_changed then return false, "OpenAI credential owner has changed" end
 	local tokens, err = self:requestToken({
 		grant_type = "authorization_code",
 		client_id = self.client_id,
@@ -343,9 +374,10 @@ function SubscriptionAuth:requestDeviceCode()
 end
 
 ---@param device_code openai.DeviceCode
+---@param exchange openai.ExchangeSubscriptionCode?
 ---@return boolean
 ---@return string?
-function SubscriptionAuth:completeDeviceLogin(device_code)
+function SubscriptionAuth:completeDeviceLogin(device_code, exchange)
 	local deadline = self.get_time() + self.device_login_timeout
 	while self.get_time() < deadline do
 		local res, err = self.request(self.device_token_url, json.encode({
@@ -367,6 +399,10 @@ function SubscriptionAuth:completeDeviceLogin(device_code)
 			then
 				return false, "OpenAI device login response is missing authorization data"
 			end
+			if exchange then
+				local ok, err = exchange(decoded.authorization_code, decoded.code_verifier, self.device_redirect_uri)
+				return not not ok, err
+			end
 			return self:exchangeAuthorizationCode(
 				decoded.authorization_code,
 				decoded.code_verifier,
@@ -381,9 +417,10 @@ function SubscriptionAuth:completeDeviceLogin(device_code)
 end
 
 ---@param on_code fun(device_code: openai.DeviceCode)
+---@param exchange openai.ExchangeSubscriptionCode?
 ---@return boolean
 ---@return string?
-function SubscriptionAuth:loginWithDeviceCode(on_code)
+function SubscriptionAuth:loginWithDeviceCode(on_code, exchange)
 	self:setStatus("logging_in")
 	local device_code, err = self:requestDeviceCode()
 	if not device_code then
@@ -392,7 +429,7 @@ function SubscriptionAuth:loginWithDeviceCode(on_code)
 	end
 	on_code(device_code)
 	local ok
-	ok, err = self:completeDeviceLogin(device_code)
+	ok, err = self:completeDeviceLogin(device_code, exchange)
 	if not ok then
 		self:setStatus("error", err)
 		return false, err
@@ -403,6 +440,8 @@ end
 ---@return boolean
 ---@return string?
 function SubscriptionAuth:refresh()
+	if self.owner_changed then return false, "OpenAI credential owner has changed" end
+	if self.pending_credentials then return self:persistPendingCredentials() end
 	if self.credentials.refresh_token == "" then return false, "OpenAI login is required" end
 	local tokens, err = self:requestToken({
 		grant_type = "refresh_token",
@@ -413,18 +452,26 @@ function SubscriptionAuth:refresh()
 	return self:storeTokens(tokens)
 end
 
+---@param rejected_revision integer?
 ---@return string?
 ---@return string?
 ---@return string?
-function SubscriptionAuth:getAccess()
-	if self.credentials.access_token == "" or self.credentials.expires_at <= self.get_time() + 60 then
+---@return integer? revision
+function SubscriptionAuth:getAccess(rejected_revision)
+	if self.owner_changed then return nil, nil, "OpenAI credential owner has changed" end
+	if rejected_revision == self.revision then self.rejected_revision = rejected_revision end
+	if self.pending_credentials or self.rejected_revision == self.revision
+		or self.credentials.access_token == "" or self.credentials.expires_at <= self.get_time() + 60
+	then
 		local ok, err = self:refresh()
 		if not ok then
 			self:setStatus("error", err)
 			return nil, nil, err
 		end
 	end
-	return self.credentials.access_token, self.credentials.account_id
+	local credentials = self.credentials
+	if credentials.access_token == "" then return nil, nil, "OpenAI login is required" end
+	return credentials.access_token, credentials.account_id, nil, self.revision
 end
 
 ---@param req web.Request
@@ -483,13 +530,11 @@ function SubscriptionAuth:startLogin()
 	return true
 end
 
+---@return boolean
+---@return string?
 function SubscriptionAuth:logout()
-	self.credentials.access_token = ""
-	self.credentials.refresh_token = ""
-	self.credentials.expires_at = 0
-	self.credentials.account_id = ""
-	self.save_credentials()
-	self:setStatus("unauthenticated")
+	self.pending_credentials = {access_token = "", refresh_token = "", expires_at = 0, account_id = ""}
+	return self:persistPendingCredentials()
 end
 
 function SubscriptionAuth:unload()

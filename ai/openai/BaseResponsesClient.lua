@@ -159,10 +159,19 @@ function BaseResponsesClient:new(options)
 	self.deadline_error = self.error_label .. " request deadline exceeded"
 end
 
+---@param rejected_revision integer?
+---@param stop (fun(): string?)?
 ---@return true?
 ---@return string?
-function BaseResponsesClient:authorize()
+function BaseResponsesClient:authorize(rejected_revision, stop)
 	return true
+end
+
+---@param status integer
+---@param headers web.Headers?
+---@return integer?
+function BaseResponsesClient:retryAuthRevision(status, headers)
+	return nil
 end
 
 ---@param client_request_id string
@@ -432,6 +441,81 @@ local function createProviderError(status, body, headers, client_request_id)
 	}
 end
 
+---@param body string
+---@param client_request_id string
+---@param deadline number?
+---@return web.HttpStream?
+---@return string?
+function BaseResponsesClient:openResponse(body, client_request_id, deadline)
+	local connect_timeout, deadline_err = self:getRemainingTimeout(deadline)
+	if deadline and not connect_timeout then return nil, deadline_err end
+
+	local stream, err = self.open_stream(self.responses_url, {
+		method = "POST",
+		headers = self:createHeaders(client_request_id),
+		timeout = connect_timeout,
+	})
+	if not stream then return nil, self:mapDeadlineError(deadline, err) or self.error_label .. " stream failed" end
+	self.active_stream = stream
+
+	local ok
+	if self.cancel_requested then
+		err = "canceled"
+	else
+		ok, err = self:applyDeadline(stream, deadline)
+		if ok then ok, err = stream:sendBody(body) end
+		if ok then ok, err = self:applyDeadline(stream, deadline) end
+		if ok then ok, err = stream:receiveHeaders() end
+	end
+	if not ok then
+		stream:close()
+		self.active_stream = nil
+		return nil, self:mapDeadlineError(deadline, err)
+	end
+	return stream
+end
+
+-- The only replay point: a rejected HTTP response, before any body events.
+---@param create_body fun(): table
+---@param deadline number?
+---@return web.HttpStream?
+---@return string?
+---@return openai.ProviderError?
+---@return string? client_request_id
+function BaseResponsesClient:startResponse(create_body, deadline)
+	self.cancel_requested = false
+	local function stop()
+		if self.cancel_requested then return "canceled" end
+		return self:mapDeadlineError(deadline)
+	end
+	local client_request_id = random.hex(16)
+	local body, rejected_revision
+	for attempt = 1, 2 do
+		local authorized, auth_err = self:authorize(rejected_revision, stop)
+		if not authorized then return nil, auth_err end
+		local stop_err = stop()
+		if stop_err then return nil, stop_err end
+		body = body or json.encode(create_body())
+		local stream, err = self:openResponse(body, client_request_id, deadline)
+		if not stream then return nil, err end
+		local res = assert(stream.res)
+		if res.status >= 200 and res.status < 300 then return stream, nil, nil, client_request_id end
+
+		rejected_revision = attempt == 1 and self:retryAuthRevision(res.status, res.headers) or nil
+		if rejected_revision then
+			stream:close()
+			self.active_stream = nil
+		else
+			local error_body, body_err = self:receiveBody(stream, deadline)
+			stream:close()
+			self.active_stream = nil
+			if not error_body then return nil, body_err end
+			local provider_error = createProviderError(res.status, error_body, res.headers, client_request_id)
+			return nil, (self.error_label .. " returned HTTP %d: %s"):format(res.status, provider_error.message), provider_error
+		end
+	end
+end
+
 ---@param request table
 ---@param on_event (fun(event: table): boolean?)?
 ---@return table? response
@@ -453,64 +537,11 @@ end
 ---@return openai.ProviderError?
 function BaseResponsesClient:runResponse(request, on_event)
 	local deadline = self:createDeadline()
-	local authorized, auth_err = self:authorize()
-	if not authorized then return nil, auth_err end
-	local connect_timeout, deadline_err = self:getRemainingTimeout(deadline)
-	if deadline and not connect_timeout then return nil, deadline_err end
-
-	local client_request_id = random.hex(16)
-	self.cancel_requested = false
-	local stream, err = self.open_stream(self.responses_url, {
-		method = "POST",
-		headers = self:createHeaders(client_request_id),
-		timeout = connect_timeout,
-	})
-	if not stream then return nil, err or self.error_label .. " stream failed" end
-	self.active_stream = stream
-	if self.cancel_requested then
-		stream:cancel("canceled")
-		self.active_stream = nil
-		return nil, "canceled"
-	end
-
-	local deadline_ok
-	deadline_ok, err = self:applyDeadline(stream, deadline)
-	if not deadline_ok then
-		stream:cancel(err)
-		self.active_stream = nil
-		return nil, err
-	end
-	local sent
-	sent, err = stream:sendBody(json.encode(self:createResponsesBody(request)))
-	if not sent then
-		err = self:mapDeadlineError(deadline, err)
-		stream:close()
-		self.active_stream = nil
-		return nil, err
-	end
-	local headers_ok
-	headers_ok, err = self:applyDeadline(stream, deadline)
-	if headers_ok then headers_ok, err = stream:receiveHeaders() end
-	if not headers_ok then
-		err = self:mapDeadlineError(deadline, err)
-		stream:close()
-		self.active_stream = nil
-		return nil, err
-	end
+	local stream, err, response_error, client_request_id =
+		self:startResponse(function() return self:createResponsesBody(request) end, deadline)
+	if not stream then return nil, err, response_error end
+	assert(client_request_id)
 	local res = assert(stream.res)
-	if res.status < 200 or res.status >= 300 then
-		local error_body
-		error_body, err = self:receiveBody(stream, deadline)
-		if not error_body then
-			stream:close()
-			self.active_stream = nil
-			return nil, err
-		end
-		stream:close()
-		self.active_stream = nil
-		local provider_error = createProviderError(res.status, error_body, res.headers, client_request_id)
-		return nil, (self.error_label .. " returned HTTP %d: %s"):format(res.status, provider_error.message), provider_error
-	end
 
 	local done = false
 	---@type string?
@@ -690,64 +721,11 @@ end
 ---@return openai.ProviderError?
 function BaseResponsesClient:runStream(messages, tools, on_text_delta, on_reasoning_delta, on_tool_call_delta)
 	local deadline = self:createDeadline()
-	local authorized, auth_err = self:authorize()
-	if not authorized then return nil, auth_err end
-	local connect_timeout, deadline_err = self:getRemainingTimeout(deadline)
-	if deadline and not connect_timeout then return nil, deadline_err end
-
-	local client_request_id = random.hex(16)
-	self.cancel_requested = false
-	local stream, err = self.open_stream(self.responses_url, {
-		method = "POST",
-		headers = self:createHeaders(client_request_id),
-		timeout = connect_timeout,
-	})
-	if not stream then return nil, err or self.error_label .. " stream failed" end
-	self.active_stream = stream
-	if self.cancel_requested then
-		stream:cancel("canceled")
-		self.active_stream = nil
-		return nil, "canceled"
-	end
-
-	local deadline_ok
-	deadline_ok, err = self:applyDeadline(stream, deadline)
-	if not deadline_ok then
-		stream:cancel(err)
-		self.active_stream = nil
-		return nil, err
-	end
-	local sent
-	sent, err = stream:sendBody(json.encode(self:createBody(messages, tools)))
-	if not sent then
-		err = self:mapDeadlineError(deadline, err)
-		stream:close()
-		self.active_stream = nil
-		return nil, err
-	end
-	local headers_ok
-	headers_ok, err = self:applyDeadline(stream, deadline)
-	if headers_ok then headers_ok, err = stream:receiveHeaders() end
-	if not headers_ok then
-		err = self:mapDeadlineError(deadline, err)
-		stream:close()
-		self.active_stream = nil
-		return nil, err
-	end
+	local stream, err, response_error, client_request_id =
+		self:startResponse(function() return self:createBody(messages, tools) end, deadline)
+	if not stream then return nil, err, response_error end
+	assert(client_request_id)
 	local res = assert(stream.res)
-	if res.status < 200 or res.status >= 300 then
-		local error_body
-		error_body, err = self:receiveBody(stream, deadline)
-		if not error_body then
-			stream:close()
-			self.active_stream = nil
-			return nil, err
-		end
-		stream:close()
-		self.active_stream = nil
-		local provider_error = createProviderError(res.status, error_body, res.headers, client_request_id)
-		return nil, (self.error_label .. " returned HTTP %d: %s"):format(res.status, provider_error.message), provider_error
-	end
 
 	local done = false
 	---@type string?

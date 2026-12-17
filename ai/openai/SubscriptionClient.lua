@@ -2,7 +2,7 @@ local class = require("class")
 local BaseResponsesClient = require("ai.openai.BaseResponsesClient")
 
 ---@class openai.ISubscriptionAuth
----@field getAccess fun(self: openai.ISubscriptionAuth): string?, string?, string?
+---@field getAccess fun(self: openai.ISubscriptionAuth, rejected_revision: integer?, stop: (fun(): string?)?): string?, string?, string?, integer?
 
 ---@class openai.SubscriptionClientOptions : openai.BaseResponsesClientOptions
 ---@field auth openai.ISubscriptionAuth
@@ -13,6 +13,7 @@ local BaseResponsesClient = require("ai.openai.BaseResponsesClient")
 ---@class openai.SubscriptionClient : openai.BaseResponsesClient
 ---@operator call: openai.SubscriptionClient
 ---@field auth openai.ISubscriptionAuth
+---@field auth_revision integer?
 local SubscriptionClient = BaseResponsesClient + {}
 
 SubscriptionClient.responses_url = "https://chatgpt.com/backend-api/codex/responses"
@@ -24,15 +25,27 @@ function SubscriptionClient:new(options)
 	BaseResponsesClient.new(self, options)
 end
 
+---@param rejected_revision integer?
+---@param stop (fun(): string?)?
 ---@return true?
 ---@return string?
-function SubscriptionClient:authorize()
-	local access_token, account_id, err = self.auth:getAccess()
+function SubscriptionClient:authorize(rejected_revision, stop)
+	local access_token, account_id, err, revision = self.auth:getAccess(rejected_revision, stop)
 	if not access_token then return nil, err or "OpenAI login is required" end
 	if not account_id or account_id == "" then return nil, "OpenAI login has no account ID" end
 	self.access_token = access_token
 	self.account_id = account_id
+	self.auth_revision = revision
 	return true
+end
+
+---@param status integer
+---@param headers web.Headers?
+---@return integer?
+function SubscriptionClient:retryAuthRevision(status, headers)
+	if status == 401 and (not headers or headers:get("cf-mitigated") ~= "challenge") then
+		return self.auth_revision
+	end
 end
 
 -- The subscription endpoint authenticates per request through the shared

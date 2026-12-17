@@ -132,12 +132,13 @@ local function openStream(url, options)
 	return stream
 end
 
-local function saveCredentials()
+---@param next_credentials openai.SubscriptionCredentials
+local function saveCredentials(next_credentials)
 	local temporary_path = auth_path .. ".tmp"
 	local file, err = io.open(temporary_path, "wb")
 	assert(file, err)
 	local ok
-	ok, err = file:write(("return %s\n"):format(stbl.encode_pretty(credentials)))
+	ok, err = file:write(("return %s\n"):format(stbl.encode_pretty(next_credentials)))
 	local close_ok, close_err = file:close()
 	assert(ok and close_ok, err or close_err)
 	assert(os.rename(temporary_path, auth_path))
