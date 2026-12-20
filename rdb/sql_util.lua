@@ -320,16 +320,22 @@ function sql_util.split_sql(sql)
 	local s, fs = 1, 1
 	local quoted = false
 
-	---@type integer?, integer?, ";"|"'"?
+	---@type integer?, integer?, ";"|"'"|"-"?
 	local _, e, v
 
 	repeat
-		_, e, v = sql:find("([;'])", fs)
+		_, e, v = sql:find("([;'%-])", fs)
 		if e then
 			fs = e + 1
 		end
 
-		if v == "'" then
+		if v == "-" then
+			-- A quote or semicolon in a comment, such as "doesn't", ends nothing.
+			if not quoted and sql:sub(e + 1, e + 1) == "-" then
+				local nl = sql:find("\n", e, true)
+				fs = nl and nl + 1 or #sql + 1
+			end
+		elseif v == "'" then
 			quoted = not quoted
 		elseif not v or v == ";" and not quoted then
 			local q = sql:sub(s, e)

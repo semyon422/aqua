@@ -72,6 +72,12 @@ end
 function ThreadRemote:start(f, ...)
 	self.thread:start()
 
+	-- The same init as pool threads, such as requiring the modules of packages.
+	self.input_channel:push({
+		name = "init",
+		codestring = ThreadPool.initFunc,
+		args = ThreadPool.initArgsFunc(),
+	})
 	self.input_channel:push({
 		name = "loadstring",
 		codestring = string.dump(f),

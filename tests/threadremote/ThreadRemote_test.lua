@@ -89,6 +89,26 @@ function test.update_all_updates_active_remotes(t)
 end
 
 ---@param t testing.T
+function test.start_runs_pool_init_first(t)
+	local ThreadPool = require("thread.ThreadPool")
+	local old_func, old_args = ThreadPool.initFunc, ThreadPool.initArgsFunc
+	withFakeLove(function()
+		ThreadPool:setInitFunc(function() end, function() return {"pkg"} end)
+		local remote = ThreadRemote("test-init", {})
+		remote:start(function() end)
+
+		local channel = remote.input_channel
+		t:eq(channel[1].name, "init", "packages are required before the worker code runs")
+		t:eq(channel[1].codestring, ThreadPool.initFunc)
+		t:tdeq(channel[1].args, {"pkg"})
+		t:eq(channel[2].name, "loadstring")
+
+		remote:stop()
+	end)
+	ThreadPool.initFunc, ThreadPool.initArgsFunc = old_func, old_args
+end
+
+---@param t testing.T
 function test.stop_unregisters_remote(t)
 	withFakeLove(function()
 		local remote = ThreadRemote("test-stop", {})

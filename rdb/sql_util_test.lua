@@ -37,6 +37,8 @@ function test.all(t)
 	t:has_error(sql_util.conditions, {true})
 
 	t:tdeq(sql_util.split_sql("'hello''wor;ld'; 'hi';    "), {"'hello''wor;ld';", " 'hi';"})
+	t:tdeq(sql_util.split_sql("-- doesn't; end\nSELECT 1 - 2;\nSELECT '--';"),
+		{"-- doesn't; end\nSELECT 1 - 2;", "\nSELECT '--';"})
 end
 
 return test
