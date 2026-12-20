@@ -56,6 +56,7 @@ end
 local function makeClient(open_stream, max_response_size, request_options)
 	---@type openai.SubscriptionClientOptions
 	local options = {
+		get_time = function() return 0 end,
 		auth = {getAccess = function() return "access", "account" end},
 		model = "gpt-test",
 		reasoning_effort = "medium",
@@ -364,6 +365,7 @@ end
 ---@param t testing.T
 function test.reports_auth_and_stream_errors(t)
 	local client = OpenAiSubscriptionClient({
+		get_time = function() return 0 end,
 		auth = {getAccess = function() return nil, nil, "login required" end},
 		model = "gpt-test",
 		reasoning_effort = "medium",
@@ -484,6 +486,83 @@ function test.native_response_exceptions_and_terminal_events_close_resources(t)
 	t:eq(err, nil)
 	t:eq(events, 1)
 	t:eq(stream.closed, true)
+end
+
+---@param t testing.T
+function test.replays_a_pre_stream_401_once_with_fresh_credentials(t)
+	local rejected = makeStream({})
+	rejected.res.status = 401
+	local accepted = makeStream({
+		[[data: {"type":"response.completed","response":{"id":"retried","status":"completed","output":[]}}]] .. "\n\n",
+	})
+	local attempts, events, now = 0, 0, 0
+	local client = makeClient(function(_, options)
+		attempts = attempts + 1
+		if attempts == 1 then
+			t:eq(options.headers.Authorization, "Bearer old")
+			return rejected
+		end
+		t:eq(options.headers.Authorization, "Bearer new")
+		t:eq(options.headers["ChatGPT-Account-Id"], "new-account")
+		t:eq(options.timeout, 40)
+		return accepted
+	end, nil, {get_time = function() return now end, auth = {getAccess = function(_, revision)
+		if revision == nil then return "old", "old-account", nil, 0 end
+		t:eq(revision, 0)
+		t:eq(rejected.closed, true)
+		now = 5
+		return "new", "new-account", nil, 1
+	end}})
+	local response = assert(client:createResponse({input = "hi"}, function() events = events + 1 end))
+	t:eq(response.id, "retried")
+	t:eq(events, 1)
+	t:eq(attempts, 2)
+	t:eq(rejected.sent_body, accepted.sent_body)
+end
+
+---@param t testing.T
+function test.does_not_replay_twice_or_retry_other_http_statuses(t)
+	for _, status in ipairs({401, 403, 429, 500}) do
+		local attempts, refreshes = 0, 0
+		local client = makeClient(function()
+			attempts = attempts + 1
+			local stream = makeStream({})
+			stream.res.status = status
+			stream.response_body = [[{"error":{"code":"denied","message":"Denied"}}]]
+			return stream
+		end, nil, {auth = {getAccess = function(_, revision)
+			if revision ~= nil then refreshes = refreshes + 1 end
+			return "access", "account", nil, refreshes
+		end}})
+		local response, _, provider_error = client:completeStream({{role = "user", content = "hi"}})
+		t:eq(response, nil)
+		t:eq(provider_error.status, status)
+		t:eq(provider_error.code, "denied")
+		t:eq(refreshes, status == 401 and 1 or 0)
+		t:eq(attempts, status == 401 and 2 or 1)
+	end
+end
+
+---@param t testing.T
+function test.cancellation_or_deadline_during_reauthorization_prevents_replay(t)
+	for _, reason in ipairs({"canceled", "OpenAI subscription request deadline exceeded"}) do
+		local attempts, now = 0, 0
+		local client
+		client = makeClient(function()
+			attempts = attempts + 1
+			local stream = makeStream({})
+			stream.res.status = 401
+			return stream
+		end, nil, {get_time = function() return now end, auth = {getAccess = function(_, revision)
+			if revision == nil then return "old", "account", nil, 0 end
+			if reason == "canceled" then client:cancel() else now = 45 end
+			return "new", "account", nil, 1
+		end}})
+		local response, err = client:createResponse({input = "hi"})
+		t:eq(response, nil)
+		t:eq(err, reason)
+		t:eq(attempts, 1)
+	end
 end
 
 return test

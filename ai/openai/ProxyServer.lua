@@ -1,8 +1,6 @@
 local class = require("class")
 local digest = require("digest")
 local json = require("web.json")
----@type {gettime: fun(): number}
-local socket = require("socket")
 local HttpServer = require("web.http.Server")
 local UsagePage = require("ai.openai.UsagePage")
 local ResponsesProtocol = require("ai.openai.ResponsesProtocol")
@@ -26,14 +24,14 @@ local ResponsesProtocol = require("ai.openai.ResponsesProtocol")
 ---@field model_redirects {[string]: string}?
 ---@field create_client fun(model: string, reasoning_effort: openai.ReasoningEffort?, request_options: openai.ProxyResponseOptions): openai.ProxyClient
 ---@field usage_repo openai.UsageRepo?
----@field fetch_usage (fun(): table?, string?, openai.ProviderError?)?
+---@field fetch_usage (fun(): table?, string?, openai.UsageFetchError?)?
 ---@field logger (fun(line: string))?
 ---@field max_body_size integer?
 ---@field client_timeout number?
 ---@field max_clients integer?
 ---@field max_concurrent_requests_per_user integer?
 ---@field max_requests_per_minute integer?
----@field get_time (fun(): number)?
+---@field get_time fun(): number
 
 ---@class openai.ProxyServer
 ---@operator call: openai.ProxyServer
@@ -43,7 +41,7 @@ local ResponsesProtocol = require("ai.openai.ResponsesProtocol")
 ---@field model_redirects {[string]: string}
 ---@field create_client fun(model: string, reasoning_effort: openai.ReasoningEffort?, request_options: openai.ProxyResponseOptions): openai.ProxyClient
 ---@field usage_repo openai.UsageRepo?
----@field fetch_usage fun(): table?, string?, openai.ProviderError?
+---@field fetch_usage fun(): table?, string?, openai.UsageFetchError?
 ---@field logger fun(line: string)
 ---@field max_body_size integer
 ---@field max_concurrent_requests_per_user integer
@@ -94,7 +92,8 @@ function ProxyServer:new(options)
 	self.max_requests_per_minute = options.max_requests_per_minute or self.max_requests_per_minute
 	self.active_requests = {}
 	self.request_windows = {}
-	self.get_time = options.get_time or socket.gettime
+	assert(type(options.get_time) == "function", "get_time is required")
+	self.get_time = options.get_time
 	local max_clients = options.max_clients or self.max_clients
 	assert(self.max_body_size >= 1, "max_body_size must be positive")
 	assert(max_clients >= 1, "max_clients must be positive")
@@ -148,11 +147,11 @@ local function sendError(res, status, message, error_type, code, request_id)
 end
 
 ---@param res web.Response
----@param provider_error openai.ProviderError
+---@param provider_error openai.ProviderError|openai.UsageFetchError
 ---@return integer status
 local function sendProviderError(res, provider_error)
 	local status = provider_error.status
-	if status < 400 or status > 599 then status = 502 end
+	if type(status) ~= "number" or status % 1 ~= 0 or status < 400 or status > 599 then status = 502 end
 	sendError(res, status, provider_error.message, provider_error.type, provider_error.code, provider_error.request_id)
 	return status
 end
@@ -345,7 +344,8 @@ end
 function ProxyServer:usage(res)
 	local usage, _, provider_error = self.fetch_usage()
 	if not usage then
-		if provider_error then return sendProviderError(res, provider_error) end
+		-- Local/auth/transport failures have no upstream HTTP status.
+		if provider_error and provider_error.status then return sendProviderError(res, provider_error) end
 		sendError(res, 502, "upstream usage request failed", "upstream_error", "upstream_error")
 		return 502
 	end

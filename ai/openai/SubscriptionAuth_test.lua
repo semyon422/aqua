@@ -210,4 +210,90 @@ function test.logs_in_with_device_code_and_jwt_expiration(t)
 	t:assert(requests[4].body:find("redirect_uri=https%3a%2f%2fauth%2eopenai%2ecom%2fdeviceauth%2fcallback", 1, true))
 end
 
+---@param t testing.T
+function test.retries_only_the_save_after_a_rotation(t)
+	local credentials = {access_token = "old", refresh_token = "old-refresh", expires_at = 3600, account_id = "old-account"}
+	local requests, saves = 0, 0
+	local token = makeToken("new-account")
+	local auth = OpenAiSubscriptionAuth({scheduler = {}, credentials = credentials,
+		get_time = function() return 0 end, open_url = function() return true end,
+		request = function(_, body)
+			requests = requests + 1
+			t:assert(body:find("refresh_token=old%2drefresh", 1, true))
+			return {status = 200, body = json.encode({access_token = token, refresh_token = "rotated", expires_in = 3600})}
+		end,
+		save_credentials = function(next_credentials)
+			saves = saves + 1
+			t:eq(next_credentials.refresh_token, "rotated")
+			if saves == 1 then error("private sqlite error") end
+			return true
+		end,
+	})
+	local _, _, _, rejected = auth:getAccess()
+	local access, _, err = auth:getAccess(rejected)
+	t:eq(access, nil)
+	t:eq(err, "OpenAI credential write failed")
+	t:eq(credentials.refresh_token, "old-refresh")
+	local new_token, account, _, revision = auth:getAccess()
+	t:eq(new_token, token)
+	t:eq(account, "new-account")
+	t:ne(revision, rejected)
+	t:eq(auth:getAccess(rejected), token)
+	t:eq(auth.status, "authenticated")
+	t:eq(requests, 1)
+	t:eq(saves, 2)
+end
+
+---@param t testing.T
+function test.generation_mismatch_discards_rotation_and_blocks_stale_guard(t)
+	local credentials = {access_token = "old", refresh_token = "old-refresh", expires_at = 3600, account_id = "account"}
+	local requests = 0
+	local auth = OpenAiSubscriptionAuth({scheduler = {}, credentials = credentials,
+		get_time = function() return 0 end, open_url = function() return true end,
+		request = function()
+			requests = requests + 1
+			return {status = 200, body = json.encode({access_token = makeToken("account"), refresh_token = "rotated", expires_in = 3600})}
+		end,
+		save_credentials = function() return false, "owner_changed" end,
+	})
+	local _, _, _, revision = auth:getAccess()
+	local access, _, err = auth:getAccess(revision)
+	t:eq(access, nil)
+	t:eq(err, "OpenAI credential owner has changed")
+	t:eq(auth.pending_credentials, nil)
+	t:eq(auth:getAccess(), nil)
+	t:eq(requests, 1)
+end
+
+---@param t testing.T
+function test.failed_exchange_keeps_credentials_and_retries_on_next_access(t)
+	local credentials = {access_token = "old", refresh_token = "old-refresh", expires_at = 3600, account_id = "account"}
+	local requests, saves = 0, 0
+	local token = makeToken("account")
+	local auth = OpenAiSubscriptionAuth({scheduler = {}, credentials = credentials,
+		get_time = function() return 0 end, open_url = function() return true end,
+		request = function()
+			requests = requests + 1
+			if requests == 1 then
+				return {status = 400, body = json.encode({error = "invalid_grant", error_description = "private"})}
+			elseif requests == 2 then
+				return {status = 200, body = json.encode({access_token = token, expires_in = 3600})}
+			end
+			return {status = 200, body = json.encode({access_token = token, refresh_token = "rotated", expires_in = 3600})}
+		end,
+		save_credentials = function() saves = saves + 1 end,
+	})
+	local _, _, _, revision = auth:getAccess()
+	local access, _, err = auth:getAccess(revision)
+	t:eq(access, nil)
+	t:eq(err, "OpenAI token request returned HTTP 400 (invalid_grant)")
+	access, _, err = auth:getAccess()
+	t:eq(access, nil)
+	t:eq(err, "OpenAI token response is missing refresh_token")
+	t:eq(credentials.refresh_token, "old-refresh")
+	t:eq(saves, 0)
+	t:eq(auth:getAccess(), token)
+	t:eq(saves, 1)
+end
+
 return test
