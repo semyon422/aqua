@@ -106,6 +106,7 @@ ffi.cdef [[
 	BOOL BASS_SetConfig(DWORD option, DWORD value);
 	DWORD BASS_GetConfig(DWORD option);
 	DWORD BASS_GetDevice();
+	BOOL BASS_SetDevice(DWORD device);
 	BOOL BASS_GetDeviceInfo(DWORD device, BASS_DEVICEINFO *info);
 	DWORD BASS_StreamPutData(HSTREAM handle, void *buffer, DWORD length);
 	DWORD BASS_StreamPutFileData(HSTREAM handle, void *buffer, DWORD length);
@@ -159,6 +160,7 @@ ffi.cdef [[
 ---@field BASS_SetConfig fun(option: integer, value: integer): integer
 ---@field BASS_GetConfig fun(option: integer): integer
 ---@field BASS_GetDevice fun(): integer
+---@field BASS_SetDevice fun(device: integer): integer
 ---@field BASS_GetDeviceInfo fun(device: integer, info: ffi.cdata*): integer
 ---@field BASS_StreamPutData fun(handle: integer, buffer: ffi.cdata*, length: integer): integer
 ---@field BASS_StreamPutFileData fun(handle: integer, buffer: ffi.cdata*, length: integer): integer
