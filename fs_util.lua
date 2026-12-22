@@ -25,7 +25,7 @@ function fs_util.extractAsync(archive, path)
 		return nil, "failed to mount archive"
 	end
 
-	rcopy(mount, path)
+	local copied, err = pcall(rcopy, mount, path)
 
 	if type(archive) == "string" then
 		if not love.filesystem.unmountFullPath(archive) then
@@ -35,6 +35,7 @@ function fs_util.extractAsync(archive, path)
 		return nil, "failed to unmount archive"
 	end
 
+	if not copied then return nil, tostring(err) end
 	return true
 end
 fs_util.extractAsync = thread.async(fs_util.extractAsync)
