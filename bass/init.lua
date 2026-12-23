@@ -268,6 +268,7 @@ function __bass.getDevices()
 	local info = device_info[0]
 	local device = 0
 	while bass.BASS_GetDeviceInfo(device, device_info) ~= 0 do
+		---@type bass.Device
 		local d = {
 			id = device,
 			enabled = bit.band(info.flags, bass_device_info.BASS_DEVICE_ENABLED) ~= 0,
@@ -284,6 +285,19 @@ function __bass.getDevices()
 		device = device + 1
 	end
 
+	return devices
+end
+
+---@return audio.Device[]
+function __bass.getPlaybackDevices()
+	---@type audio.Device[]
+	local devices = {}
+	for _, d in ipairs(__bass.getDevices()) do
+		local name = d.name
+		if d.enabled and d.id > 0 and name then
+			devices[#devices + 1] = {id = d.id, name = name, key = d.driver or name}
+		end
+	end
 	return devices
 end
 

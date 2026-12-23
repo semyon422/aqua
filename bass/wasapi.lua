@@ -1,3 +1,4 @@
+local bit = require("bit")
 local ffi = require("ffi")
 require("bass")
 
@@ -25,8 +26,10 @@ ffi.cdef [[
 
 ---@class bass.wasapi.DeviceInfo: ffi.cdata*
 ---@field name ffi.cdata*
+---@field id ffi.cdata*?
 ---@field flags integer
 ---@field mixfreq integer
+---@field mixchans integer
 ---@field minperiod number
 
 ---@class bass.wasapi.Info: ffi.cdata*
@@ -57,6 +60,34 @@ local wasapi = {
 ---@return bass.wasapi.Api
 function wasapi.load()
 	return ffi.load("basswasapi") --[[@as bass.wasapi.Api]]
+end
+
+---@class bass.wasapi.PlaybackDevice: audio.Device
+---@field default boolean
+---@field mixfreq integer
+---@field mixchans integer
+---@field minperiod number
+
+---@param api bass.wasapi.Api?
+---@return bass.wasapi.PlaybackDevice[]
+function wasapi.getPlaybackDevices(api)
+	api = api or wasapi.load()
+	---@type bass.wasapi.PlaybackDevice[]
+	local devices = {}
+	local info = ffi.new("BASS_WASAPI_DEVICEINFO") --[[@as bass.wasapi.DeviceInfo]]
+	local id = 0
+	while api.BASS_WASAPI_GetDeviceInfo(id, info) ~= 0 do
+		if bit.band(info.flags, wasapi.BASS_DEVICE_ENABLED + wasapi.BASS_DEVICE_INPUT) == wasapi.BASS_DEVICE_ENABLED then
+			local name = ffi.string(info.name)
+			devices[#devices + 1] = {
+				id = id, name = name, key = info.id ~= nil and ffi.string(info.id) or name,
+				default = bit.band(info.flags, wasapi.BASS_DEVICE_DEFAULT) ~= 0,
+				mixfreq = info.mixfreq, mixchans = info.mixchans, minperiod = info.minperiod,
+			}
+		end
+		id = id + 1
+	end
+	return devices
 end
 
 return wasapi
