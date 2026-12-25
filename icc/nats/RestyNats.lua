@@ -80,6 +80,8 @@ function RestyNats:start()
 		port = self.port,
 		timeout = 60000, -- 1 minute
 		keepalive = false,
+		-- shortcut: the client still caps active sockets, remove when it supports unpooled connects.
+		keepalive_size = 256,
 	})
 	if not cli then
 		self.connect_failed = true
